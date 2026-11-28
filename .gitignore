@@ -1,0 +1,28 @@
+# Local toolchains, build outputs, runtime files & private/test artifacts
+.tools/
+dist/
+artifacts/
+research/
+coursepilot-douyin/
+H3SsdManager.cs
+android-windows-lan-mirroring-plan-*.md
+platform-constraints-*.md
+
+# Build & IDE directories
+**/bin/
+**/obj/
+**/build/
+**/.gradle/
+**/.kotlin/
+**/.runtime/
+**/local.properties
+.vs/
+.idea/
+*.user
+*.suo
+*.log
+*.apk
+*.exe
+*.zip
+*.rar
+*.sha256

@@ -1,0 +1,153 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build, Unit Test & Lint Android APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain
+
+      - name: Stage APK
+        run: |
+          mkdir -p out-apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk out-apk/LanMirror-Android.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanMirror-Android-APK
+          path: out-apk/LanMirror-Android.apk
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows EXE & Package
+    needs: build-android
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run Windows unit & smoke tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet run --project tests/QrExpiry
+          dotnet run --project tests/SmartSaveSmoke
+          dotnet run --project tests/GlobalHotkey
+          node tests/measure-drag-latency.cjs
+
+      - name: Publish self-contained Windows x64 EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet publish windows/LanMirror/LanMirror.csproj -c Release -r win-x64 --self-contained true -o dist/LanMirror-Windows
+          Get-ChildItem -LiteralPath dist/LanMirror-Windows -Filter '*.xml' -File -ErrorAction SilentlyContinue | Remove-Item -Force
+          Get-ChildItem -LiteralPath dist/LanMirror-Windows -Filter '*.pdb' -File -ErrorAction SilentlyContinue | Remove-Item -Force
+          foreach ($lang in @('cs','de','es','fr','it','ja','ko','pl','pt-BR','ru','tr','zh-Hant')) {
+            $langDir = Join-Path dist/LanMirror-Windows $lang
+            if (Test-Path -LiteralPath $langDir) { Remove-Item -LiteralPath $langDir -Recurse -Force }
+          }
+
+      - name: Download MediaMTX & FFmpeg binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist/LanMirror-Windows/media | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/LanMirror-Windows/licenses | Out-Null
+
+          # MediaMTX v1.21.3
+          $mtxZip = Join-Path $env:TEMP 'mediamtx.zip'
+          $mtxDir = Join-Path $env:TEMP 'mediamtx'
+          Invoke-WebRequest -Uri 'https://github.com/bluenviron/mediamtx/releases/download/v1.21.3/mediamtx_v1.21.3_windows_amd64.zip' -OutFile $mtxZip
+          Expand-Archive -Path $mtxZip -DestinationPath $mtxDir -Force
+          Copy-Item -LiteralPath (Join-Path $mtxDir 'mediamtx.exe') -Destination dist/LanMirror-Windows/media/mediamtx.exe
+          Copy-Item -LiteralPath (Join-Path $mtxDir 'LICENSE') -Destination dist/LanMirror-Windows/media/LICENSE-MediaMTX
+
+          # FFmpeg essentials Windows x64
+          $ffZip = Join-Path $env:TEMP 'ffmpeg.zip'
+          $ffDir = Join-Path $env:TEMP 'ffmpeg'
+          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath $ffDir -Force
+          $ffmpegExe = Get-ChildItem -Path $ffDir -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $ffDir -Recurse -Filter 'ffprobe.exe' | Select-Object -First 1
+          Copy-Item -LiteralPath $ffmpegExe.FullName -Destination dist/LanMirror-Windows/media/ffmpeg.exe
+          Copy-Item -LiteralPath $ffprobeExe.FullName -Destination dist/LanMirror-Windows/media/ffprobe.exe
+
+          Get-ChildItem -LiteralPath licenses -File | Copy-Item -Destination dist/LanMirror-Windows/licenses
+          Copy-Item -LiteralPath README.md,THIRD-PARTY-NOTICES.md -Destination dist/LanMirror-Windows
+
+      - name: Download Android APK artifact into package
+        uses: actions/download-artifact@v4
+        with:
+          name: LanMirror-Android-APK
+          path: dist/LanMirror-Windows
+
+      - name: Verify RecordingCrop against bundled FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cropOut = Join-Path $env:TEMP 'recording-crop-ci'
+          dotnet run --project tests/RecordingCrop -- (Resolve-Path dist/LanMirror-Windows).Path $cropOut
+
+      - name: Package ZIP and SHA256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $zip = (Resolve-Path release-assets).Path + '\LanMirror-Windows-x64.zip'
+          Compress-Archive -Path dist/LanMirror-Windows -DestinationPath $zip -CompressionLevel Optimal
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText($zip + '.sha256', "$hash  LanMirror-Windows-x64.zip`n", [System.Text.UTF8Encoding]::new($false))
+          Copy-Item -LiteralPath dist/LanMirror-Windows/LanMirror-Android.apk -Destination release-assets/LanMirror-Android.apk
+
+      - name: Upload Windows Release Package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanMirror-Windows-Package
+          path: |
+            release-assets/LanMirror-Windows-x64.zip
+            release-assets/LanMirror-Windows-x64.zip.sha256
+            release-assets/LanMirror-Android.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/LanMirror-Windows-x64.zip
+            release-assets/LanMirror-Windows-x64.zip.sha256
+            release-assets/LanMirror-Android.apk
