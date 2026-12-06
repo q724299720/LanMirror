@@ -1,19 +1,64 @@
-// Playback diagnostics, low-latency WebRTC hints, muted-audio sync decoupling, and stall watchdog.
+// Playback diagnostics, low-latency WebRTC hints, A/V sync decoupling, and stall watchdog.
 (() => {
   const Peer = window.RTCPeerConnection;
+  const queryParams = new URLSearchParams(window.location.search);
+  const lowLatencyMode = queryParams.get('lowLatency') !== '0';
   let peer, previous, previousAudio, displayDelay = null;
   let fullStream = null;
-  let desiredMuted = null;
+  let videoOnlyStream = null;
+  let audioOnlyStream = null;
+  let decoupledAudioEl = null;
+  let desiredMuted = queryParams.get('muted') === 'true';
   let desiredVolume = 1.0;
   let screenW = 0, screenH = 0;
   let highLatencyStreak = 0;
   const startedAt = performance.now();
 
+  const decoupleAudioVideoSync = sdp => {
+    if (!sdp || !sdp.includes('m=audio ') || !sdp.includes('m=video ')) return sdp;
+    const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+    const lines = sdp.split(eol);
+    let section = '';
+    const out = lines.map(line => {
+      if (line.startsWith('m=')) {
+        section = line.startsWith('m=audio ') ? 'audio' : line.startsWith('m=video ') ? 'video' : 'other';
+        return line;
+      }
+      if (line.startsWith('a=msid-semantic:')) {
+        return 'a=msid-semantic: WMS *';
+      }
+      if (section === 'audio' && line.startsWith('a=msid:')) {
+        const match = /^a=msid:(\S+)(.*)$/.exec(line);
+        if (match && !match[1].endsWith('-audio')) {
+          return `a=msid:${match[1]}-audio${match[2]}`;
+        }
+      }
+      return line;
+    });
+    return out.join(eol);
+  };
+
+  const ensureAudioElement = () => {
+    if (decoupledAudioEl && decoupledAudioEl.isConnected) return decoupledAudioEl;
+    let el = document.getElementById('lanmirror-audio');
+    if (!el && document.body) {
+      el = document.createElement('audio');
+      el.id = 'lanmirror-audio';
+      el.autoplay = true;
+      el.style.display = 'none';
+      document.body.appendChild(el);
+    }
+    decoupledAudioEl = el;
+    return el;
+  };
+
   const applyReceiverTargets = pc => {
     if (!pc || typeof pc.getReceivers !== 'function') return;
     for (const r of pc.getReceivers()) {
       if (!r || !r.track) continue;
-      const targetMs = r.track.kind === 'video' ? 30 : 40;
+      const targetMs = lowLatencyMode
+        ? (r.track.kind === 'video' ? 15 : 30)
+        : (r.track.kind === 'video' ? 30 : 40);
       try { if ('jitterBufferTarget' in r) r.jitterBufferTarget = targetMs; } catch (_) {}
       try { if ('playoutDelayHint' in r) r.playoutDelayHint = targetMs / 1000; } catch (_) {}
     }
@@ -23,8 +68,36 @@
     const video = document.querySelector('video');
     if (!video) return;
     const muted = desiredMuted !== null ? desiredMuted : video.muted;
+    const clampedVol = Math.max(0, Math.min(1, desiredVolume));
+
+    if (lowLatencyMode) {
+      video.muted = true;
+      if (videoOnlyStream && video.srcObject !== videoOnlyStream) {
+        video.srcObject = videoOnlyStream;
+        video.play().catch(() => {});
+      }
+      if (audioOnlyStream) {
+        const audioEl = ensureAudioElement();
+        if (audioEl) {
+          audioEl.muted = muted;
+          try { audioEl.volume = clampedVol; } catch (_) {}
+          if (muted) {
+            if (audioEl.srcObject !== null) audioEl.srcObject = null;
+          } else {
+            if (audioEl.srcObject !== audioOnlyStream) audioEl.srcObject = audioOnlyStream;
+            if (audioEl.paused) audioEl.play().catch(() => {});
+          }
+        }
+      }
+      return;
+    }
+
+    if (decoupledAudioEl) {
+      decoupledAudioEl.muted = true;
+      decoupledAudioEl.srcObject = null;
+    }
     video.muted = muted;
-    try { video.volume = Math.max(0, Math.min(1, desiredVolume)); } catch (_) {}
+    try { video.volume = clampedVol; } catch (_) {}
     if (!fullStream) return;
     const videoTracks = fullStream.getVideoTracks();
     if (muted && videoTracks.length > 0) {
@@ -65,10 +138,20 @@
       peer = this;
       previous = null;
       previousAudio = null;
+      videoOnlyStream = null;
+      audioOnlyStream = null;
       this.addEventListener('track', evt => {
         if (evt.streams && evt.streams[0]) fullStream = evt.streams[0];
+        if (evt.track) {
+          if (evt.track.kind === 'video') {
+            videoOnlyStream = new MediaStream([evt.track]);
+          } else if (evt.track.kind === 'audio') {
+            audioOnlyStream = new MediaStream([evt.track]);
+          }
+        }
         applyReceiverTargets(this);
         queueMicrotask(applyAudioMode);
+        setTimeout(applyAudioMode, 0);
       });
       this.addEventListener('connectionstatechange', () => {
         if (this.connectionState === 'connected') {
@@ -76,6 +159,18 @@
           applyAudioMode();
         }
       });
+    }
+
+    setRemoteDescription(desc) {
+      if (lowLatencyMode && desc && typeof desc.sdp === 'string') {
+        try {
+          const nextSdp = decoupleAudioVideoSync(desc.sdp);
+          if (nextSdp !== desc.sdp) {
+            desc = { type: desc.type, sdp: nextSdp };
+          }
+        } catch (_) {}
+      }
+      return super.setRemoteDescription(desc);
     }
   };
 

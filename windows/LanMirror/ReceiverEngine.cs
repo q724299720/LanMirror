@@ -61,8 +61,9 @@ public sealed class ReceiverEngine : IDisposable
     public bool HasAudio { get { lock (gate) return claimed && audioAvailable && DateTimeOffset.UtcNow - controlSeen < TimeSpan.FromSeconds(6); } }
     public bool CanControl { get { lock (gate) return claimed && controlAvailable && Status == "正在投屏" && DateTimeOffset.UtcNow - controlSeen < TimeSpan.FromSeconds(6); } }
     public string Host { get; private set; } = Addresses().FirstOrDefault() ?? "127.0.0.1";
+    public bool LowLatencyMode { get; set; } = true;
     public string PairUri { get { lock (gate) return $"lanmirror://pair?v=1&host={Host}&port={PairPort}&token={token}"; } }
-    public string PlayerUri { get { lock (gate) return $"http://127.0.0.1:8889/{path}?muted=false&autoplay=true&controls=false"; } }
+    public string PlayerUri { get { lock (gate) return $"http://127.0.0.1:8889/{path}?muted=false&autoplay=true&controls=false&lowLatency={(LowLatencyMode ? "1" : "0")}"; } }
     public string Status { get; private set; } = "正在启动";
     private static string Secret() => Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
 
@@ -258,7 +259,7 @@ public sealed class ReceiverEngine : IDisposable
         // Only local desktop diagnostics can read the pairing URI; no credentials are returned.
         server.MapGet("/api/info", (HttpContext context) =>
             IPAddress.IsLoopback(context.Connection.RemoteIpAddress ?? IPAddress.None)
-                ? Results.Json(new { pairUri = PairUri, playerUri = PlayerUri, status = Status, canControl = CanControl, hasAudio = HasAudio, audioRoute, playback,
+                ? Results.Json(new { pairUri = PairUri, playerUri = PlayerUri, status = Status, canControl = CanControl, hasAudio = HasAudio, audioRoute, lowLatencyMode = LowLatencyMode, playback,
                     telemetry = Telemetry, recording = Recording.Active, recordingDirectory = Recording.DirectoryPath, qrExpiresAt = expires,
                     screenWidth = ScreenSize.Width, screenHeight = ScreenSize.Height, browse = Browser, saveStatus, saveBusy })
                 : Results.StatusCode(403));
@@ -315,7 +316,7 @@ public sealed class ReceiverEngine : IDisposable
             var config = $$"""
                 logLevel: warn
                 logDestinations: [stdout]
-                writeQueueSize: 128
+                writeQueueSize: 512
                 rtsp: true
                 rtspAddress: 127.0.0.1:8554
                 rtspTransports: [tcp]

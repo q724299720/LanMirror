@@ -6,6 +6,7 @@ public sealed class AppSettings
 {
     public double Volume { get; set; } = 1.0;
     public int Bitrate { get; set; } = 4_000_000;
+    public bool LowLatencyMode { get; set; } = true;
     public bool AutoDimOnConnect { get; set; }
     public bool SkipDuplicates { get; set; } = true;
     public bool IncludeTitleInFilename { get; set; }

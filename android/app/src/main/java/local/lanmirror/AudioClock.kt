@@ -4,16 +4,19 @@ internal fun audioFrameTimestampUs(captureNs: Long, captureFrame: Long, firstFra
     (captureNs + (firstFrame - captureFrame) * 1_000_000_000L / sampleRate) / 1000
 
 /**
- * Tracks AudioRecord capture timestamps against real BOOTTIME to prevent unbounded
- * A/V timestamp drift when AudioRecord overruns, pauses, or resets its frame counter.
+ * Tracks AudioRecord capture timestamps against real BOOTTIME to prevent A/V
+ * timestamp drift and align audio PTS with VideoEncoder's output-time clock.
  */
 internal class AudioTimestampTracker(
     private val sampleRate: Int,
-    private val maxImmediateBehindUs: Long = 160_000L,
-    private val maxSustainedBehindUs: Long = 80_000L,
-    private val maxAheadUs: Long = 50_000L,
-    private val sustainedThresholdChunks: Int = 5
+    private val maxImmediateBehindUs: Long = 60_000L,
+    private val maxSustainedBehindUs: Long = 30_000L,
+    private val maxAheadUs: Long = 30_000L,
+    private val sustainedThresholdChunks: Int = 4,
+    private val pipelineOffsetUs: Long = 20_000L,
+    private val anchorOnFirstChunk: Boolean = true
 ) {
+    private var initialized = false
     private var framesRead = 0L
     private var frameOffset = 0L
     private var lastTimestampUs = 0L
@@ -27,34 +30,44 @@ internal class AudioTimestampTracker(
         captureFrame: Long = 0L
     ): Long {
         val chunkDurationUs = chunkFrames * 1_000_000L / sampleRate
-        val expectedStartUs = nowUs - chunkDurationUs
+        val targetUs = if (anchorOnFirstChunk) nowUs + pipelineOffsetUs else nowUs - chunkDurationUs
         val rawUs = if (hasCaptureTimestamp) {
-            val candidateUs = audioFrameTimestampUs(captureNs, captureFrame, framesRead + frameOffset, sampleRate)
-            val behindUs = expectedStartUs - candidateUs
-            val aheadUs = candidateUs - nowUs
-            val resync = when {
-                aheadUs > maxAheadUs -> true
-                behindUs > maxImmediateBehindUs -> true
-                behindUs > maxSustainedBehindUs -> {
-                    behindStreak++
-                    behindStreak >= sustainedThresholdChunks
-                }
-                else -> {
-                    behindStreak = 0
-                    false
-                }
-            }
-            if (resync) {
+            if (!initialized && anchorOnFirstChunk) {
+                initialized = true
                 behindStreak = 0
-                val targetFirstFrame = captureFrame + (expectedStartUs * 1000L - captureNs) * sampleRate / 1_000_000_000L
+                val targetFirstFrame = captureFrame + (targetUs * 1000L - captureNs) * sampleRate / 1_000_000_000L
                 frameOffset = targetFirstFrame - framesRead
-                expectedStartUs
+                targetUs
             } else {
-                candidateUs
+                initialized = true
+                val candidateUs = audioFrameTimestampUs(captureNs, captureFrame, framesRead + frameOffset, sampleRate)
+                val behindUs = targetUs - candidateUs
+                val aheadUs = candidateUs - targetUs
+                val resync = when {
+                    aheadUs > maxAheadUs -> true
+                    behindUs > maxImmediateBehindUs -> true
+                    behindUs > maxSustainedBehindUs -> {
+                        behindStreak++
+                        behindStreak >= sustainedThresholdChunks
+                    }
+                    else -> {
+                        behindStreak = 0
+                        false
+                    }
+                }
+                if (resync) {
+                    behindStreak = 0
+                    val targetFirstFrame = captureFrame + (targetUs * 1000L - captureNs) * sampleRate / 1_000_000_000L
+                    frameOffset = targetFirstFrame - framesRead
+                    targetUs
+                } else {
+                    candidateUs
+                }
             }
         } else {
+            initialized = true
             behindStreak = 0
-            expectedStartUs
+            targetUs
         }
         framesRead += chunkFrames
         lastTimestampUs = maxOf(lastTimestampUs + 1L, rawUs)

@@ -56,7 +56,7 @@ internal sealed class MainForm : Form
     private readonly GlobalHotkey nextHotkey = new();
     private readonly GlobalHotkey pauseHotkey = new();
     private readonly GlobalHotkey bossHotkey = new();
-    private readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Text = "局域网投屏 · LanMirror 1.0", Visible = false };
+    private readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Text = "局域网投屏 · LanMirror 1.0.1", Visible = false };
     private Keys quickKey = Keys.Enter;
     private bool quickMode, stoppingRecording, autoDimApplied, usbMode;
     private DateTimeOffset quickEnabledAt;
@@ -95,6 +95,7 @@ internal sealed class MainForm : Form
         saveSettings = Path.Combine(settingsDir, "save-directory.txt");
         appSettingsPath = Path.Combine(settingsDir, "settings.json");
         settings = AppSettings.Load(appSettingsPath);
+        engine.LowLatencyMode = settings.LowLatencyMode;
         saveHistory = new SaveHistory(Path.Combine(settingsDir, "save-history.json"));
         trustedDevices = new TrustedDevices(Path.Combine(settingsDir, "trusted-devices.json"));
         engine.IsDeviceTrusted = trustedDevices.IsTrusted;
@@ -121,7 +122,7 @@ internal sealed class MainForm : Form
             return tcs.Task;
         };
 
-        Text = "局域网投屏 · LanMirror 1.0";
+        Text = "局域网投屏 · LanMirror 1.0.1";
         AllowDrop = true;
         DragEnter += (_, e) => { if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true && engine.Status == "正在投屏") e.Effect = DragDropEffects.Copy; };
         DragDrop += (_, e) =>
@@ -857,7 +858,7 @@ internal sealed class MainForm : Form
         if (player.CoreWebView2 is null) return;
         var muted = sound.SelectedIndex != 1;
         player.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { action = "audioRoute", muted }));
-        await player.CoreWebView2.ExecuteScriptAsync("(() => { const v = document.querySelector('video'); if (v) v.muted = " + (muted ? "true" : "false") + "; })()");
+        await player.CoreWebView2.ExecuteScriptAsync("(() => { const a = document.getElementById('lanmirror-audio'); const v = document.querySelector('video'); if (a) { a.muted = " + (muted ? "true" : "false") + "; } else if (v) { v.muted = " + (muted ? "true" : "false") + "; } })()");
     }
 
     private void ApplyVolume()
@@ -1075,11 +1076,20 @@ internal sealed class MainForm : Form
         {
             if (SettingsDialogs.ShowSettings(this, settings, trustedDevices, null))
             {
+                var lowLatencyChanged = engine.LowLatencyMode != settings.LowLatencyMode;
+                engine.LowLatencyMode = settings.LowLatencyMode;
                 settings.Save(appSettingsPath);
                 ApplyBossHotkey();
                 if (!quickMode) quickStatus.Text = $"开启后，全局按键保存，{settings.BrowseSeconds}秒未保存自动划走。";
                 if (engine.CanControl) engine.SendControl(new ControlCommand("browse-config", Seconds: settings.BrowseSeconds));
-                saveStatus.Text = "设置已保存并生效。";
+                if (lowLatencyChanged && player.CoreWebView2 is not null && engine.Status == "正在投屏")
+                {
+                    lastSentScreen = default;
+                    player.Source = new Uri(engine.PlayerUri);
+                }
+                saveStatus.Text = lowLatencyChanged
+                    ? $"已{(settings.LowLatencyMode ? "开启" : "关闭")}极速低延迟模式并生效。"
+                    : "设置已保存并生效。";
             }
         }
         finally
@@ -1114,7 +1124,9 @@ internal sealed class MainForm : Form
         playbackStatus.ForeColor = stats.JitterBufferMs > 250 || delayMs > 300
             ? Color.FromArgb(180, 83, 9)
             : Color.FromArgb(22, 101, 52);
-        playbackStatus.Text = $"画面：{stats.FramesPerSecond:F0} fps · 缓冲 {stats.JitterBufferMs:F0} ms";
+        var modeTag = engine.LowLatencyMode ? "极速" : "同步";
+        playbackStatus.Text = $"画面：{stats.FramesPerSecond:F0} fps · 缓冲 {stats.JitterBufferMs:F0} ms（{modeTag}）";
+        hints.SetToolTip(playbackStatus, $"视频缓冲：{stats.JitterBufferMs:F0} ms · 音频缓冲：{stats.AudioJitterBufferMs:F0} ms · 渲染延迟：{delayMs:F0} ms · 解码：{stats.DecodeMs:F1} ms");
     }
 
     private async Task RunUiAsync(Func<Task> action, string context)

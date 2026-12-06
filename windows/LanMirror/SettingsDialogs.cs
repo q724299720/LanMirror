@@ -8,9 +8,9 @@ internal static class SettingsDialogs
     {
         using var dialog = new Form
         {
-            Text = "更多设置 · 保存 / 快捷 / 录屏 / 托盘 / 设备",
+            Text = "更多设置 · 延迟 / 保存 / 快捷 / 录屏 / 托盘 / 设备",
             Width = 560,
-            Height = 625,
+            Height = 655,
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MinimizeBox = false,
@@ -27,6 +27,7 @@ internal static class SettingsDialogs
             return box;
         }
 
+        var lowLatency = AddCheck("无线极速低延迟模式（音画解耦播放，避免音频抖动拖慢画面）", settings.LowLatencyMode);
         var skipDup = AddCheck("抖音保存自动去重（已保存且文件仍在时自动跳过）", settings.SkipDuplicates);
         var includeTitle = AddCheck("文件名包含作品标题/文案摘要（自动清洗非法字符）", settings.IncludeTitleInFilename);
         var saveCaption = AddCheck("同时保存配套文案与分享链接 .txt 文件", settings.SaveCaptionTxt);
@@ -115,6 +116,7 @@ internal static class SettingsDialogs
         dialog.CancelButton = cancel;
 
         if (dialog.ShowDialog(owner) != DialogResult.OK) return false;
+        settings.LowLatencyMode = lowLatency.Checked;
         settings.SkipDuplicates = skipDup.Checked;
         settings.IncludeTitleInFilename = includeTitle.Checked;
         settings.SaveCaptionTxt = saveCaption.Checked;

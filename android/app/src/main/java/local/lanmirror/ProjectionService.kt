@@ -109,7 +109,7 @@ class ProjectionService : Service(), ConnectChecker {
                 runCatching { resizeCache(60) }
             }
             fun prepareVideo(fps: Int) = s.prepareVideo(maxOf(width, height), min(width, height),
-                if (fps == 60) targetBitrate else min(targetBitrate, 2_500_000), fps = fps, iFrameInterval = 2,
+                if (fps == 60) targetBitrate else min(targetBitrate, 2_500_000), fps = fps, iFrameInterval = 1,
                 rotation = if (height > width) 90 else 0,
                 profile = MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
                 level = if (fps == 60) MediaCodecInfo.CodecProfileLevel.AVCLevel42 else MediaCodecInfo.CodecProfileLevel.AVCLevel4)
@@ -117,8 +117,8 @@ class ProjectionService : Service(), ConnectChecker {
                 check(prepareVideo(30)) { "当前设备无法初始化 H.264 编码器" }
                 30
             }
-            // Real screen updates still render at full 60fps; cap static-screen idle keepalive to 15fps to reduce heat and thermal throttling.
-            s.getGlInterface().setForceRender(true, min(15, fps))
+            // Real screen updates render at full 60fps; keep static-screen idle keepalive at 30fps so frame-gap jumps do not inflate WebRTC's jitter estimator.
+            s.getGlInterface().setForceRender(true, min(30, fps))
             // StreamBase also needs a prepared encoder for NoAudioSource; it emits no PCM.
             check(if (transmitAudio) s.prepareAudio(48000, true, 96000) else s.prepareAudio(32000, false, 64000)) {
                 "无法初始化声音编码器，请关闭声音开关后重试"
@@ -311,7 +311,37 @@ class ProjectionService : Service(), ConnectChecker {
         super.onDestroy()
     }
     override fun onConnectionStarted(url: String) { status = "正在连接电脑…" }
-    override fun onConnectionSuccess() { reconnectAttempts = 0; status = "正在投屏" }
+    override fun onConnectionSuccess() {
+        reconnectAttempts = 0
+        status = "正在投屏"
+        tuneRtspTcpSocket(stream)
+    }
+
+    private fun tuneRtspTcpSocket(rtsp: RtspStream?) {
+        if (rtsp == null) return
+        runCatching {
+            fun getFieldValue(target: Any, name: String): Any? {
+                var cls: Class<*>? = target.javaClass
+                while (cls != null) {
+                    val field = runCatching { cls.getDeclaredField(name) }.getOrNull()
+                    if (field != null) {
+                        field.isAccessible = true
+                        return field.get(target)
+                    }
+                    cls = cls.superclass
+                }
+                return null
+            }
+            val rtspClient = getFieldValue(rtsp, "rtspClient") ?: return
+            val streamSocket = getFieldValue(rtspClient, "socket") ?: return
+            val javaSocket = getFieldValue(streamSocket, "socket") as? java.net.Socket ?: return
+            javaSocket.tcpNoDelay = true
+            runCatching { javaSocket.trafficClass = 0x88 } // DSCP AF41 -> Wi-Fi WMM AC_VI low-latency priority
+            Log.i("LanMirror", "RTSP TCP socket tuned: tcpNoDelay=${javaSocket.tcpNoDelay}, trafficClass=${javaSocket.trafficClass}")
+        }.onFailure { err ->
+            Log.w("LanMirror", "Unable to tune RTSP TCP socket: ${err.message}")
+        }
+    }
     override fun onConnectionFailed(reason: String) {
         Log.e("LanMirror", "Streaming connection failed: $reason")
         scheduleReconnect(reason)
