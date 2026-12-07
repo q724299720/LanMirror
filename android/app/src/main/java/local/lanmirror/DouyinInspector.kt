@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
@@ -23,6 +24,8 @@ class DouyinInspector(private val service: AccessibilityService) {
     private var kind = "unknown"
     private var swipes = 0
     private var nextAction = 0L
+    private var allowSwipeAt = 0L
+    private var lastCopyBounds: Rect? = null
     private var clipboardWindow: AppCompatTextView? = null
     var activity = ""
     var copiedAfter = 0L
@@ -30,10 +33,10 @@ class DouyinInspector(private val service: AccessibilityService) {
 
     fun inspect(id: String, done: (JSONObject) -> Unit) {
         cancel()
-        request = id; callback = done; kind = "unknown"; swipes = 0; nextAction = 0
+        request = id; callback = done; kind = "unknown"; swipes = 0; nextAction = 0; allowSwipeAt = 0; lastCopyBounds = null
         main.postDelayed({ if (request == id && callback != null) finish(error =
             if (kind == "live") "未能自动进入直播间并完成清屏，请手动清屏后重试"
-            else "未获取到分享链接，请手动粘贴链接") }, 22000)
+            else "未获取到分享链接，请手动粘贴链接") }, 20000)
         val root = service.rootInActiveWindow
         if (root == null) { finish(error = "无法读取页面，请重新开启无障碍服务后重试"); return }
         if (!isDouyin(root)) { finish(error = "当前不是抖音页面，请先打开需要保存的内容"); return }
@@ -43,13 +46,20 @@ class DouyinInspector(private val service: AccessibilityService) {
         if (kind == "live" || douyinLiveAction(labels) == "enter") {
             kind = "live"; prepareLive(id, 0); return
         }
-        if (copyLink(nodes)) return
-        if (nodes.any { it.text?.toString() in setOf("分享给", "分享至") }) { waitForCopy(id, 0); return }
+        if (copyLink(nodes, requireStable = false)) return
+        if (nodes.any { it.text?.toString() in setOf("分享给", "分享至") }) {
+            allowSwipeAt = SystemClock.uptimeMillis() + 300
+            waitForCopy(id, 0)
+            return
+        }
         val share = nodes.firstOrNull { node ->
             node.isVisibleToUser && isDouyinShareLabel(node.contentDescription?.toString().orEmpty(), node.text?.toString().orEmpty())
         }
         if (share == null || !click(share)) { finish(error = "未找到分享入口，请粘贴抖音分享链接"); return }
-        nextAction = SystemClock.uptimeMillis() + 1600
+        val now = SystemClock.uptimeMillis()
+        // Wait for the share sheet slide-up animation before polling so we never tap mid-animation coordinates.
+        nextAction = now + 550
+        allowSwipeAt = now + 1100
         waitForCopy(id, 0)
     }
 
@@ -60,15 +70,15 @@ class DouyinInspector(private val service: AccessibilityService) {
             val current = nodes(root).filter { it.isVisibleToUser }
             val action = douyinLiveAction(current.flatMap { listOfNotNull(it.text?.toString(), it.contentDescription?.toString()) })
             if (action == "ready") {
-                main.postDelayed({ if (request == id && callback != null) finish() }, 400)
+                main.postDelayed({ if (request == id && callback != null) finish() }, 250)
                 return
             }
             if (action != "" && SystemClock.uptimeMillis() >= nextAction) {
                 val target = current.firstOrNull { douyinLiveAction(listOf(it.text?.toString().orEmpty(), it.contentDescription?.toString().orEmpty())) == action }
-                if (target != null && click(target)) nextAction = SystemClock.uptimeMillis() + 1200
+                if (target != null && click(target)) nextAction = SystemClock.uptimeMillis() + 650
             }
         }
-        if (attempt < 75) main.postDelayed({ prepareLive(id, attempt + 1) }, 250)
+        if (attempt < 90) main.postDelayed({ prepareLive(id, attempt + 1) }, 180)
         else finish(error = "未找到直播清屏入口，请手动清屏后重试")
     }
 
@@ -76,10 +86,13 @@ class DouyinInspector(private val service: AccessibilityService) {
         main.postDelayed({
             if (request != id || callback == null) return@postDelayed
             val root = service.rootInActiveWindow
-            if (root != null && isDouyin(root) && SystemClock.uptimeMillis() >= nextAction) {
+            val now = SystemClock.uptimeMillis()
+            if (root != null && isDouyin(root) && now >= nextAction) {
                 val current = nodes(root)
-                if (copyLink(current)) return@postDelayed
-                if (swipes < 6) {
+                if (copyLink(current, requireStable = true)) return@postDelayed
+                if (lastCopyBounds != null) {
+                    // Copy button is visible and still settling; check again on the next 150ms tick before swiping.
+                } else if (swipes < 6 && now >= allowSwipeAt) {
                     val metrics = service.resources.displayMetrics
                     val row = current.filter { node ->
                         val bounds = Rect().also(node::getBoundsInScreen)
@@ -88,19 +101,33 @@ class DouyinInspector(private val service: AccessibilityService) {
                     if (row != null) {
                         val bounds = Rect().also(row::getBoundsInScreen)
                         val path = Path().apply { moveTo(bounds.right - bounds.width() * .1f, bounds.exactCenterY()); lineTo(bounds.exactCenterX(), bounds.exactCenterY()) }
-                        service.dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 400)).build(), null, null)
-                        swipes++; nextAction = SystemClock.uptimeMillis() + 1800
+                        service.dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 280)).build(), null, null)
+                        swipes++
+                        nextAction = now + 650
+                        allowSwipeAt = now + 850
                     }
                 }
             }
-            if (attempt < 75) waitForCopy(id, attempt + 1)
+            if (attempt < 95) waitForCopy(id, attempt + 1)
             else finish(error = "未找到复制链接按钮，请手动粘贴分享链接")
-        }, 250)
+        }, 150)
     }
 
-    private fun copyLink(nodes: List<AccessibilityNodeInfo>): Boolean {
-        val node = nodes.firstOrNull { it.isVisibleToUser && isDouyinCopyLabel(it.contentDescription?.toString().orEmpty(), it.text?.toString().orEmpty()) } ?: return false
+    private fun copyLink(nodes: List<AccessibilityNodeInfo>, requireStable: Boolean = true): Boolean {
+        val node = nodes.firstOrNull { it.isVisibleToUser && isDouyinCopyLabel(it.contentDescription?.toString().orEmpty(), it.text?.toString().orEmpty()) }
+        if (node == null) {
+            lastCopyBounds = null
+            return false
+        }
+        val bounds = Rect().also(node::getBoundsInScreen)
+        if (bounds.isEmpty) return false
+        if (requireStable && lastCopyBounds != bounds) {
+            lastCopyBounds = bounds
+            return false
+        }
+        lastCopyBounds = null
         copiedAfter = System.currentTimeMillis()
+        Log.i("LanMirror", "DouyinInspector tapping copyLink at $bounds")
         return click(node, true)
     }
 
@@ -122,32 +149,59 @@ class DouyinInspector(private val service: AccessibilityService) {
         clipboardWindow?.let { service.getSystemService(WindowManager::class.java).removeView(it) }
         clipboardWindow = null
     }
-    private fun captureClipboard(id: String) {
+    private fun captureClipboard(id: String, retry: Int = 0) {
         if (request != id || callback == null || !ProjectionService.active) return
         val window = object : AppCompatTextView(service) {
+            private var handled = false
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
                 super.onWindowFocusChanged(hasWindowFocus)
-                if (hasWindowFocus) main.postDelayed({
-                    if (request == id && callback != null && clipboardWindow === this) {
+                if (hasWindowFocus && !handled) {
+                    handled = true
+                    main.postDelayed({
+                        if (request != id || callback == null || clipboardWindow !== this) return@postDelayed
                         val clip = service.getSystemService(ClipboardManager::class.java).primaryClip
-                        captured(clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(service)?.toString(),
-                            clip != null && clip.description.timestamp >= copiedAfter - 500)
-                    }
-                }, 150)
+                        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(service)?.toString()
+                        val ts = clip?.description?.timestamp ?: -1L
+                        val fresh = clip != null && ts >= copiedAfter - 1000
+                        val valid = fresh && text != null && text.contains(Regex("https://(?:[A-Za-z0-9-]+\\.)?(?:douyin|iesdouyin)\\.com/"))
+                        Log.i("LanMirror", "DouyinInspector clip retry=$retry hasClip=${clip != null} ts=$ts copiedAfter=$copiedAfter fresh=$fresh valid=$valid")
+                        if (valid || retry >= 2) {
+                            captured(text, fresh)
+                        } else {
+                            // Release focus back to Douyin so its async short-link copy can complete, then probe again.
+                            closeClipboardWindow()
+                            main.postDelayed({ captureClipboard(id, retry + 1) }, 700)
+                        }
+                    }, 150)
+                }
             }
         }
-        window.text = "正在读取分享链接…"; window.setTextColor(Color.WHITE)
-        window.setBackgroundColor(Color.rgb(37, 99, 235)); window.gravity = Gravity.CENTER
+        window.text = "读取链接…"
+        window.textSize = 12f
+        window.setTextColor(Color.WHITE)
+        window.setBackgroundColor(Color.rgb(30, 41, 59))
+        window.gravity = Gravity.CENTER
         val density = service.resources.displayMetrics.density
-        val params = WindowManager.LayoutParams((240 * density).toInt(), (48 * density).toInt(),
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT)
-        params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; params.y = (72 * density).toInt()
+        val params = WindowManager.LayoutParams(
+            (136 * density).toInt(), (34 * density).toInt(),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        )
+        params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        params.y = (56 * density).toInt()
         clipboardWindow = window
         service.getSystemService(WindowManager::class.java).addView(window, params)
         main.postDelayed({
-            if (request == id && callback != null && clipboardWindow === window)
-                finish(error = "未能获得读取分享链接的窗口焦点，请手动粘贴链接")
-        }, 1500)
+            if (request == id && callback != null && clipboardWindow === window) {
+                if (retry < 2) {
+                    closeClipboardWindow()
+                    main.postDelayed({ captureClipboard(id, retry + 1) }, 500)
+                } else {
+                    finish(error = "未能获得读取分享链接的窗口焦点，请手动粘贴链接")
+                }
+            }
+        }, 1200)
     }
     private fun isDouyin(node: AccessibilityNodeInfo) = node.packageName?.toString() in setOf("com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite")
     private fun nodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
@@ -170,8 +224,8 @@ class DouyinInspector(private val service: AccessibilityService) {
             object : AccessibilityService.GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (copying) main.postDelayed({
-                        captureClipboard(id)
-                    }, 1200)
+                        captureClipboard(id, 0)
+                    }, 950)
                 }
                 override fun onCancelled(gestureDescription: GestureDescription?) {
                     if (request == id) finish(error = "页面操作被打断，请关闭菜单后重试")

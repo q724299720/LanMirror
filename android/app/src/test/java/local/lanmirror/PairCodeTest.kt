@@ -23,4 +23,14 @@ class PairCodeTest {
             assertThrows(IllegalArgumentException::class.java) { PairCode.parse(value) }
         }
     }
+    @Test fun validatesOptionalUdpStreamUrlStrictly() {
+        assertEquals(
+            "rtsp://192.168.1.50:8554/phone_abc",
+            Pairing.validateOptionalUdpUrl("rtsp://192.168.1.50:8554/phone_abc", "192.168.1.50")
+        )
+        assertEquals("", Pairing.validateOptionalUdpUrl("rtsp://192.168.1.99:8554/phone_abc", "192.168.1.50"))
+        assertEquals("", Pairing.validateOptionalUdpUrl("http://192.168.1.50:8554/phone_abc", "192.168.1.50"))
+        assertEquals("", Pairing.validateOptionalUdpUrl("rtsp://user:pass@192.168.1.50:8554/phone_abc", "192.168.1.50"))
+        assertEquals("", Pairing.validateOptionalUdpUrl("", "192.168.1.50"))
+    }
 }

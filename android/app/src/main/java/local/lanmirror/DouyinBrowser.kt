@@ -64,23 +64,28 @@ class DouyinBrowser(private val service: AccessibilityService) {
     fun pageScrolled() { if (!busy) deadline.reset() }
 
     fun next(afterSave: Boolean = true) {
-        if (!enabled || busy) return
+        if (busy) return
+        if (!enabled) {
+            busy = true
+            advance(0, false, afterSave, oneShot = true)
+            return
+        }
         paused = false; blocked = false; busy = true; deadline.reset()
         info = BrowseInfo("next")
-        advance(0, false, afterSave)
+        advance(0, false, afterSave, oneShot = false)
     }
 
-    private fun advance(attempt: Int, exitedRoom: Boolean, dismissPanel: Boolean) {
-        if (!enabled || paused) { busy = false; return }
+    private fun advance(attempt: Int, exitedRoom: Boolean, dismissPanel: Boolean, oneShot: Boolean) {
+        if ((!oneShot && (!enabled || paused))) { busy = false; return }
         val page = page()
         if (page?.room == true && !exitedRoom) {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-            main.postDelayed({ advance(attempt + 1, true, false) }, 800)
+            main.postDelayed({ advance(attempt + 1, true, false, oneShot) }, 550)
             return
         }
         if (page == null && dismissPanel && attempt == 0 && service.rootInActiveWindow?.packageName?.toString() in setOf("com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite")) {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-            main.postDelayed({ advance(attempt + 1, exitedRoom, false) }, 700)
+            main.postDelayed({ advance(attempt + 1, exitedRoom, false, oneShot) }, 400)
             return
         }
         if (page != null && !page.room) {
@@ -88,21 +93,22 @@ class DouyinBrowser(private val service: AccessibilityService) {
             @Suppress("DEPRECATION") (service.getSystemService(WindowManager::class.java)).defaultDisplay.getRealMetrics(metrics)
             val x = metrics.widthPixels * .5f
             val path = Path().apply { moveTo(x, metrics.heightPixels * .78f); lineTo(x, metrics.heightPixels * .25f) }
-            val accepted = service.dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 350)).build(),
+            val accepted = service.dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 260)).build(),
                 object : AccessibilityService.GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) { main.postDelayed({ finishNext(true) }, 700) }
-                    override fun onCancelled(gestureDescription: GestureDescription?) { finishNext(false) }
+                    override fun onCompleted(gestureDescription: GestureDescription?) { main.postDelayed({ finishNext(true, oneShot) }, 450) }
+                    override fun onCancelled(gestureDescription: GestureDescription?) { finishNext(false, oneShot) }
                 }, main)
-            if (!accepted) finishNext(false)
+            if (!accepted) finishNext(false, oneShot)
             return
         }
-        if (attempt < 8) main.postDelayed({ advance(attempt + 1, exitedRoom, false) }, 500)
-        else finishNext(false)
+        if (attempt < 10) main.postDelayed({ advance(attempt + 1, exitedRoom, false, oneShot) }, 300)
+        else finishNext(false, oneShot)
     }
 
-    private fun finishNext(success: Boolean) {
-        if (!enabled) return
-        busy = false; deadline.reset()
+    private fun finishNext(success: Boolean, oneShot: Boolean = false) {
+        busy = false
+        if (oneShot || !enabled) return
+        deadline.reset()
         if (!success) { paused = true; blocked = true }
         info = BrowseInfo(if (success) "outside" else "blocked")
     }

@@ -32,12 +32,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var quickConnect: Button
     private lateinit var usbConnect: Button
     private lateinit var sendFileToPc: Button
+    private lateinit var syncClipToPc: Button
     private lateinit var stop: Button
     private lateinit var controlStatus: TextView
+    private lateinit var permSummary: TextView
+    private lateinit var permContainer: LinearLayout
+    private lateinit var permA11yRow: LinearLayout
+    private lateinit var permAudioRow: LinearLayout
+    private lateinit var permNotifyRow: LinearLayout
     private lateinit var audio: CheckBox
     private lateinit var qualitySpinner: Spinner
     private val qualityKeys = arrayOf("smooth", "balanced", "hd")
-    private val qualityLabels = arrayOf("画质：流畅省电（720p · 30fps · 2M）", "画质：均衡高清（1280p · 60fps · 4M）", "画质：超清高码（1280p · 60fps · 6.5M）")
+    private val qualityLabels = arrayOf("画质：流畅省电（1280长边 · 30fps · 3M）", "画质：均衡高清（1920长边 · 60fps · 6M）", "画质：超清原画（2160长边 · 60fps · 8.5M）")
     private var pendingAudio = false
     private var pendingQuality = "balanced"
     private var pairing = false
@@ -61,10 +67,12 @@ class MainActivity : AppCompatActivity() {
             scan.isEnabled = !pairing && pending == null && !ProjectionService.active
             usbConnect.isEnabled = !pairing && pending == null && !ProjectionService.active
             sendFileToPc.isEnabled = ProjectionService.active && ProjectionService.currentSession != null
+            syncClipToPc.isEnabled = ProjectionService.active && ProjectionService.currentSession != null
             stop.isEnabled = ProjectionService.active
             audio.isEnabled = Build.VERSION.SDK_INT >= 29 && !ProjectionService.active && !pairing && pending == null
             qualitySpinner.isEnabled = !ProjectionService.active && !pairing && pending == null
             updateQuickConnectButton()
+            updatePermissionChecklist()
             val controlMessage = if (ControlAccessibilityService.instance != null) "电脑控制已开启：投屏时可使用" else "电脑控制未开启"
             if (controlStatus.text.toString() != controlMessage) controlStatus.text = controlMessage
             handler.postDelayed(this, 700)
@@ -86,6 +94,9 @@ class MainActivity : AppCompatActivity() {
                 handler.post { Toast.makeText(this, "发送失败：${e.localizedMessage}", Toast.LENGTH_LONG).show() }
             }
         }.start()
+    }
+    private val audioOnlyPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) {
+        updatePermissionChecklist()
     }
     private val audioPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) {
@@ -109,7 +120,8 @@ class MainActivity : AppCompatActivity() {
             try {
                 startForegroundService(Intent(this, ProjectionService::class.java)
                     .putExtra("session", session.toJson()).putExtra("code", result.resultCode).putExtra("data", result.data)
-                    .putExtra("audio", shareAudio).putExtra("quality", quality))
+                    .putExtra("audio", shareAudio).putExtra("quality", quality)
+                    .putExtra("deviceId", deviceId).putExtra("deviceName", deviceName))
             } catch (e: Exception) {
                 ProjectionService.status = "无法开始投屏：${e.localizedMessage}"
                 Thread { Pairing.release(session) }.start()
@@ -134,10 +146,42 @@ class MainActivity : AppCompatActivity() {
             text = value; textSize = size
             setPadding(0, 0, 0, dp(gap)); root.addView(this)
         }
-        text("局域网投屏", 30f)
-        text("把手机屏幕显示在 Windows 电脑上", 17f, 24)
-        text("1  手机和电脑连接同一局域网\n2  电脑打开 LanMirror\n3  扫码或点下方一键直连，允许屏幕共享", 16f, 24)
-        status = text(ProjectionService.status, 16f, 18)
+        text("局域网投屏", 28f, 8)
+        text("把手机屏幕低延迟投屏到 Windows 电脑", 15f, 14)
+
+        // First-run 3-step permission readiness checklist (auto-collapses to 1 line once all granted)
+        val permCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(android.graphics.Color.parseColor("#F1F5F9"))
+        }
+        permSummary = TextView(this).apply {
+            textSize = 14f
+            setTextColor(android.graphics.Color.parseColor("#0F172A"))
+            permCard.addView(this)
+        }
+        permContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; permCard.addView(this) }
+        fun makePermRow(label: String, actionLabel: String, onClick: () -> Unit): LinearLayout {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, 0)
+            }
+            row.addView(TextView(this).apply { text = "○ $label"; textSize = 13.5f }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(Button(this).apply { text = actionLabel; textSize = 12.5f; setOnClickListener { onClick() } }, LinearLayout.LayoutParams(-2, dp(38)))
+            permContainer.addView(row)
+            return row
+        }
+        permA11yRow = makePermRow("无障碍反向控制与抖音保存", "去开启") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        permAudioRow = makePermRow("应用声音采集权限", "去授权") {
+            audioOnlyPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        permNotifyRow = makePermRow("前台通知提醒权限", "去授权") {
+            if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+        }
+        root.addView(permCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+
+        status = text(ProjectionService.status, 15.5f, 14)
         audio = CheckBox(this).apply {
             text = "传输手机应用声音（Android 10+）"
             isChecked = savedInstanceState?.getBoolean("audioSelected") ?: (Build.VERSION.SDK_INT >= 29)
@@ -187,7 +231,18 @@ class MainActivity : AppCompatActivity() {
             isEnabled = false
             setOnClickListener { filePicker.launch("*/*") }
         }
-        root.addView(sendFileToPc, LinearLayout.LayoutParams(-1, dp(52)))
+        root.addView(sendFileToPc, LinearLayout.LayoutParams(-1, dp(48)))
+        syncClipToPc = Button(this).apply {
+            text = "同步手机剪贴板到电脑"
+            isEnabled = false
+            setOnClickListener {
+                if (ProjectionService.syncClipboardNow(this@MainActivity))
+                    Toast.makeText(this@MainActivity, "已将手机剪贴板同步到电脑", Toast.LENGTH_SHORT).show()
+                else
+                    Toast.makeText(this@MainActivity, "当前手机剪贴板为空", Toast.LENGTH_SHORT).show()
+            }
+        }
+        root.addView(syncClipToPc, LinearLayout.LayoutParams(-1, dp(48)))
         stop = Button(this).apply {
             text = "停止投屏"
             setOnClickListener { this@MainActivity.stopService(Intent(this@MainActivity, ProjectionService::class.java)) }
@@ -207,6 +262,29 @@ class MainActivity : AppCompatActivity() {
         text("\n应用声音需要录音权限，不采集麦克风。\n部分应用禁止共享声音。仅在可信局域网使用。", 13f)
         setContentView(ScrollView(this).apply { isFillViewport = true; addView(root) })
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+    }
+
+    private fun updatePermissionChecklist() {
+        val a11yOk = ControlAccessibilityService.instance != null
+        val audioOk = Build.VERSION.SDK_INT < 29 || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val notifyOk = Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        permA11yRow.visibility = if (a11yOk) android.view.View.GONE else android.view.View.VISIBLE
+        permAudioRow.visibility = if (audioOk) android.view.View.GONE else android.view.View.VISIBLE
+        permNotifyRow.visibility = if (notifyOk) android.view.View.GONE else android.view.View.VISIBLE
+        val allOk = a11yOk && audioOk && notifyOk
+        permContainer.visibility = if (allOk) android.view.View.GONE else android.view.View.VISIBLE
+        if (allOk) {
+            permSummary.text = "✓ 权限已全部就绪（无障碍 / 声音 / 通知）"
+            permSummary.setTextColor(android.graphics.Color.parseColor("#166534"))
+        } else {
+            val missing = listOfNotNull(
+                if (!a11yOk) "无障碍" else null,
+                if (!audioOk) "声音" else null,
+                if (!notifyOk) "通知" else null
+            ).joinToString("、")
+            permSummary.text = "首次使用建议开启：$missing"
+            permSummary.setTextColor(android.graphics.Color.parseColor("#9A3412"))
+        }
     }
 
     private fun currentQuickTarget(): DiscoveredHost? {

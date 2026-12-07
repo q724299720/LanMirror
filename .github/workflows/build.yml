@@ -30,14 +30,30 @@ jobs:
 
       - name: Build, Unit Test & Lint Android APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain
+          ./gradlew :app:testDebugUnitTest :app:lintDebug --console=plain
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > release.keystore
+            export KEYSTORE_PATH="$PWD/release.keystore"
+            ./gradlew :app:assembleRelease --console=plain
+          else
+            ./gradlew :app:assembleDebug --console=plain
+          fi
 
       - name: Stage APK
         run: |
           mkdir -p out-apk
-          cp android/app/build/outputs/apk/debug/app-debug.apk out-apk/LanMirror-Android.apk
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk out-apk/LanMirror-Android.apk
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk out-apk/LanMirror-Android.apk
+          fi
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
@@ -63,6 +79,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          dotnet run --project windows/LanMirror.Tests
           dotnet run --project tests/QrExpiry
           dotnet run --project tests/SmartSaveSmoke
           dotnet run --project tests/GlobalHotkey

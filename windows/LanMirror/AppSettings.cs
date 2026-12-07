@@ -7,6 +7,11 @@ public sealed class AppSettings
     public double Volume { get; set; } = 1.0;
     public int Bitrate { get; set; } = 4_000_000;
     public bool LowLatencyMode { get; set; } = true;
+    public bool PreferUdpLan { get; set; }
+    public bool AutoBitrate { get; set; } = true;
+    public bool WatchClipboardLinks { get; set; }
+    public bool SyncPhoneClipboard { get; set; } = true;
+    public bool CheckUpdatesOnStartup { get; set; } = true;
     public bool AutoDimOnConnect { get; set; }
     public bool SkipDuplicates { get; set; } = true;
     public bool IncludeTitleInFilename { get; set; }
@@ -32,7 +37,7 @@ public sealed class AppSettings
                 if (loaded is not null)
                 {
                     loaded.Volume = Math.Clamp(loaded.Volume, 0.0, 1.0);
-                    loaded.Bitrate = Math.Clamp(loaded.Bitrate, 500_000, 12_000_000);
+                    loaded.Bitrate = Math.Clamp(loaded.Bitrate, 500_000, 16_000_000);
                     loaded.BrowseSeconds = Math.Clamp(loaded.BrowseSeconds, 3, 120);
                     loaded.MaxRecordingMinutes = Math.Clamp(loaded.MaxRecordingMinutes, 0, 360);
                     loaded.RecordSegmentMinutes = Math.Clamp(loaded.RecordSegmentMinutes, 5, 180);

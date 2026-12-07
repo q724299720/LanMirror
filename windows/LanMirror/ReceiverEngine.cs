@@ -29,6 +29,7 @@ public sealed class ReceiverEngine : IDisposable
     public Func<string, string, CancellationToken, Task<(bool Allowed, bool Trust)>>? PairApprovalHandler { get; set; }
     public Func<string>? UploadDirectoryProvider { get; set; }
     public event Action<string>? FileReceived;
+    public event Action<string>? ClipboardReceived;
     private readonly Dictionary<string, (string Path, string Name)> stagedFiles = new(StringComparer.Ordinal);
     private PhoneTelemetry? telemetry;
     public PhoneTelemetry? Telemetry { get { lock (gate) return telemetry; } }
@@ -56,12 +57,13 @@ public sealed class ReceiverEngine : IDisposable
     private DateTimeOffset playbackUpdatedAt;
     public (PlaybackStats? Stats, DateTimeOffset UpdatedAt) LatestPlayback { get { lock (gate) return (latestPlayback, playbackUpdatedAt); } }
     public StreamRecording Recording { get; } = new();
-    private string inspectionId = "";
-    private TaskCompletionSource<ContentInspection>? inspection;
+    private readonly Dictionary<string, TaskCompletionSource<ContentInspection>> pendingContent = new(StringComparer.Ordinal);
+    private string activeCaptureId = "";
     public bool HasAudio { get { lock (gate) return claimed && audioAvailable && DateTimeOffset.UtcNow - controlSeen < TimeSpan.FromSeconds(6); } }
     public bool CanControl { get { lock (gate) return claimed && controlAvailable && Status == "正在投屏" && DateTimeOffset.UtcNow - controlSeen < TimeSpan.FromSeconds(6); } }
     public string Host { get; private set; } = Addresses().FirstOrDefault() ?? "127.0.0.1";
     public bool LowLatencyMode { get; set; } = true;
+    public bool PreferUdpLan { get; set; }
     public string PairUri { get { lock (gate) return $"lanmirror://pair?v=1&host={Host}&port={PairPort}&token={token}"; } }
     public string PlayerUri { get { lock (gate) return $"http://127.0.0.1:8889/{path}?muted=false&autoplay=true&controls=false&lowLatency={(LowLatencyMode ? "1" : "0")}"; } }
     public string Status { get; private set; } = "正在启动";
@@ -110,7 +112,8 @@ public sealed class ReceiverEngine : IDisposable
                 Status = "等待手机确认屏幕共享";
                 if (!string.IsNullOrWhiteSpace(request.DeviceId))
                     TrustDevice?.Invoke(request.DeviceId.Trim(), (request.DeviceName ?? "").Trim());
-                return Results.Json(new { streamUrl = $"rtsp://{Host}:{PairPort}/{path}", user = "phone", password, controlToken = control });
+                var udpUrl = PreferUdpLan && Host != "127.0.0.1" ? $"rtsp://{Host}:8554/{path}" : "";
+                return Results.Json(new { streamUrl = $"rtsp://{Host}:{PairPort}/{path}", udpStreamUrl = udpUrl, user = "phone", password, controlToken = control });
             }
         });
         server.MapPost("/api/pair-request", async (HttpContext context) =>
@@ -147,7 +150,8 @@ public sealed class ReceiverEngine : IDisposable
                 pairingDeadline = DateTimeOffset.UtcNow.AddMinutes(3);
                 Status = "等待手机确认屏幕共享";
                 var streamHost = request?.Usb == true ? "127.0.0.1" : Host;
-                return Results.Json(new { streamUrl = $"rtsp://{streamHost}:{PairPort}/{path}", user = "phone", password, controlToken = control });
+                var udpUrl = request?.Usb != true && PreferUdpLan && streamHost != "127.0.0.1" ? $"rtsp://{streamHost}:8554/{path}" : "";
+                return Results.Json(new { streamUrl = $"rtsp://{streamHost}:{PairPort}/{path}", udpStreamUrl = udpUrl, user = "phone", password, controlToken = control });
             }
         });
         server.MapGet("/api/files/{fileId}", (HttpContext context, string fileId) =>
@@ -190,6 +194,18 @@ public sealed class ReceiverEngine : IDisposable
             FileReceived?.Invoke(dest);
             return Results.Ok(new { file = Path.GetFileName(dest) });
         });
+        server.MapPost("/api/clipboard", async (HttpContext context) =>
+        {
+            if (!context.Request.HasJsonContentType()) return Results.StatusCode(415);
+            lock (gate)
+                if (!claimed || context.Request.Headers["X-Session-Key"] != control) return Results.Unauthorized();
+            ClipboardPayload? body;
+            try { body = await context.Request.ReadFromJsonAsync<ClipboardPayload>(); }
+            catch (JsonException) { return Results.BadRequest(); }
+            if (body?.Text is null || body.Text.Length is 0 or > 4000) return Results.BadRequest();
+            ClipboardReceived?.Invoke(body.Text);
+            return Results.Ok();
+        });
         server.MapPost("/api/release", (HttpContext context) =>
         {
             lock (gate)
@@ -211,11 +227,13 @@ public sealed class ReceiverEngine : IDisposable
             lock (gate)
             {
                 if (!claimed || context.Request.Headers["X-Session-Key"] != control) return Results.Unauthorized();
-                if (result is null || result.RequestId != inspectionId || inspection is null ||
+                if (result is null || !pendingContent.TryGetValue(result.RequestId, out var pending) ||
                     result.Kind is not ("video" or "images" or "live" or "unknown") || result.ShareText is null || result.Error is null ||
                     result.ShareText.Length > 2000 || result.Error.Length > 500 || result.Media is not null && !DouyinDownload.ValidMedia(result.Media))
                     return Results.BadRequest();
-                inspection.TrySetResult(result);
+                pendingContent.Remove(result.RequestId);
+                if (activeCaptureId == result.RequestId) activeCaptureId = "";
+                pending.TrySetResult(result);
                 return Results.Ok();
             }
         });
@@ -302,7 +320,8 @@ public sealed class ReceiverEngine : IDisposable
         lock (gate)
         {
             StopMedia();
-            inspection?.TrySetException(new IOException("投屏会话已结束")); inspection = null; inspectionId = "";
+            foreach (var pending in pendingContent.Values) pending.TrySetException(new IOException("投屏会话已结束"));
+            pendingContent.Clear(); activeCaptureId = "";
             Host = host;
             token = Secret(); path = "phone_" + Secret(); password = Secret(); control = Secret();
             expires = DateTimeOffset.UtcNow.AddMinutes(3);
@@ -313,13 +332,17 @@ public sealed class ReceiverEngine : IDisposable
             screenWidth = screenHeight = 0;
             browse = new();
             Status = "等待手机扫码（过期自动更新）";
+            var rtspBind = PreferUdpLan ? ":8554" : "127.0.0.1:8554";
+            var rtspTransports = PreferUdpLan ? "[udp, tcp]" : "[tcp]";
             var config = $$"""
                 logLevel: warn
                 logDestinations: [stdout]
                 writeQueueSize: 512
                 rtsp: true
-                rtspAddress: 127.0.0.1:8554
-                rtspTransports: [tcp]
+                rtspAddress: {{rtspBind}}
+                rtspTransports: {{rtspTransports}}
+                rtpAddress: :8000
+                rtcpAddress: :8001
                 rtspTrustedProxies: [127.0.0.1]
                 rtmp: false
                 hls: false
@@ -381,7 +404,7 @@ public sealed class ReceiverEngine : IDisposable
     {
         lock (gate)
         {
-            var allowed = command.Action is "resolve" or "bitrate" or "vol-up" or "vol-down" or "pull-file"
+            var allowed = command.Action is "resolve" or "bitrate" or "reorient" or "vol-up" or "vol-down" or "pull-file"
                 ? claimed && Status == "正在投屏" && DateTimeOffset.UtcNow - controlSeen < TimeSpan.FromSeconds(6)
                 : CanControl;
             if (!allowed || !command.Valid()) return false;
@@ -411,29 +434,39 @@ public sealed class ReceiverEngine : IDisposable
         }
     }
 
-    public Task<ContentInspection> InspectContentAsync(CancellationToken token) => RequestContentAsync("", token);
-    public Task<ContentInspection> ResolveContentAsync(string share, CancellationToken token) => RequestContentAsync(share, token);
+    public Task<ContentInspection> CaptureContentAsync(CancellationToken token) => RequestContentAsync("capture", "", token);
+    public Task<ContentInspection> InspectContentAsync(CancellationToken token) => RequestContentAsync("inspect", "", token);
+    public Task<ContentInspection> ResolveContentAsync(string share, CancellationToken token) => RequestContentAsync("resolve", share, token);
 
-    private async Task<ContentInspection> RequestContentAsync(string share, CancellationToken token)
+    private async Task<ContentInspection> RequestContentAsync(string action, string share, CancellationToken token)
     {
+        var isUiCapture = action is "capture" or "inspect";
+        string requestId;
         TaskCompletionSource<ContentInspection> pending;
         lock (gate)
         {
-            if (share == "" && !CanControl) throw new IOException("请先连接投屏，并在手机开启电脑控制与智能保存无障碍服务。");
-            if (share != "") DouyinDownload.ShareUri(share);
-            if (inspection is not null) throw new IOException("正在识别，请稍候。");
-            inspectionId = Guid.NewGuid().ToString("N");
-            inspection = pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!SendControl(new ControlCommand(share == "" ? "inspect" : "resolve", RequestId: inspectionId, ShareText: share)))
-            { inspection = null; throw new IOException("无法发送识别请求，请重试。"); }
+            if (isUiCapture && !CanControl) throw new IOException("请先连接投屏，并在手机开启电脑控制与智能保存无障碍服务。");
+            if (!isUiCapture) DouyinDownload.ShareUri(share);
+            if (isUiCapture && activeCaptureId != "") throw new IOException("正在获取当前作品链接，请稍候。");
+            requestId = Guid.NewGuid().ToString("N");
+            pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            pendingContent[requestId] = pending;
+            if (isUiCapture) activeCaptureId = requestId;
+            if (!SendControl(new ControlCommand(action, RequestId: requestId, ShareText: share)))
+            {
+                pendingContent.Remove(requestId);
+                if (activeCaptureId == requestId) activeCaptureId = "";
+                throw new IOException("无法发送识别请求，请重试。");
+            }
         }
-        try { return await pending.Task.WaitAsync(TimeSpan.FromSeconds(120), token).ConfigureAwait(false); }
+        try { return await pending.Task.WaitAsync(TimeSpan.FromSeconds(isUiCapture ? 25 : 60), token).ConfigureAwait(false); }
         finally
         {
-            lock (gate) if (inspection == pending)
+            lock (gate)
             {
-                if (token.IsCancellationRequested) SendControl(new ControlCommand("cancel"));
-                inspection = null; inspectionId = "";
+                if (pendingContent.Remove(requestId) && isUiCapture && token.IsCancellationRequested)
+                    SendControl(new ControlCommand("cancel"));
+                if (activeCaptureId == requestId) activeCaptureId = "";
             }
         }
     }
@@ -601,20 +634,21 @@ public sealed class ReceiverEngine : IDisposable
 
     private sealed record PairRequest(string Token, string? DeviceId = null, string? DeviceName = null);
     private sealed record DirectPairRequest(string DeviceId, string? DeviceName = null, bool Usb = false);
+    private sealed record ClipboardPayload(string Text);
 }
 
 public sealed record ControlCommand(string Action, double X = 0, double Y = 0, string Route = "", long TouchId = 0,
     string RequestId = "", string ShareText = "", bool Enabled = false, string Text = "", int Seconds = 0, double Dy = 0, int Bitrate = 0)
 {
     public bool IsTouch => Action is "down" or "move" or "up" or "cancel";
-    public bool Valid() => Action is "back" or "home" or "recents" or "notifications" or "vol-up" or "vol-down" or "browse" or "browse-pause" or "browse-toggle-pause" or "next" or "dim" ||
+    public bool Valid() => Action is "back" or "home" or "recents" or "notifications" or "vol-up" or "vol-down" or "reorient" or "browse" or "browse-pause" or "browse-toggle-pause" or "next" or "dim" ||
         Action == "audio" && (Route is "phone" or "computer") ||
         Action == "text" && Text.Length is > 0 and <= 1000 ||
         Action == "pull-file" && Guid.TryParseExact(RequestId, "N", out _) && Text.Length is > 0 and <= 260 ||
         Action == "browse-config" && Seconds is >= 3 and <= 120 ||
-        Action == "bitrate" && Bitrate is >= 500_000 and <= 12_000_000 ||
+        Action == "bitrate" && Bitrate is >= 500_000 and <= 16_000_000 ||
         Action is "scroll" or "pinch" && double.IsFinite(Dy) && Dy != 0 && double.IsFinite(X) && X is >= 0 and <= 1 && double.IsFinite(Y) && Y is >= 0 and <= 1 ||
-        Action is "inspect" or "resolve" && Guid.TryParseExact(RequestId, "N", out _) && (Action == "inspect" || ShareText.Length is > 0 and <= 2000) ||
+        Action is "capture" or "inspect" or "resolve" && Guid.TryParseExact(RequestId, "N", out _) && (Action != "resolve" || ShareText.Length is > 0 and <= 2000) ||
         Action == "cancel" && TouchId >= 0 || Action is "down" or "move" or "up" && TouchId > 0 &&
         double.IsFinite(X) && X is >= 0 and <= 1 && double.IsFinite(Y) && Y is >= 0 and <= 1;
 }

@@ -65,7 +65,7 @@ public sealed class StreamRecording : IDisposable
         finally { gate.Release(); }
     }
 
-    public async Task<string[]> StopAsync()
+    public async Task<string[]> StopAsync(Action? onRecordingHalted = null)
     {
         await gate.WaitAsync().ConfigureAwait(false);
         try
@@ -74,6 +74,7 @@ public sealed class StreamRecording : IDisposable
             using var response = await http.PatchAsJsonAsync($"/v3/config/paths/patch/{streamPath}", new { record = false }).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             Active = false;
+            try { onRecordingHalted?.Invoke(); } catch { }
             try
             {
                 var deadline = DateTime.UtcNow.AddSeconds(5);

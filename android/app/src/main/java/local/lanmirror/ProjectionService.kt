@@ -5,12 +5,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipboardManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.media.MediaCodecInfo
 import android.media.AudioManager
+import android.media.MediaCodecInfo
 import android.media.MediaScannerConnection
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -27,8 +29,8 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
-import com.pedro.common.ConnectChecker
 import com.pedro.common.AudioCodec
+import com.pedro.common.ConnectChecker
 import com.pedro.common.socket.base.SocketType
 import com.pedro.encoder.input.sources.audio.NoAudioSource
 import com.pedro.encoder.input.sources.video.ScreenSource
@@ -45,19 +47,58 @@ class ProjectionService : Service(), ConnectChecker {
         @Volatile var status = "等待扫码连接电脑"
         @Volatile var active = false
         @Volatile var currentSession: Session? = null
+        @Volatile private var lastSyncedClip = ""
+
+        fun syncClipboardNow(context: Context): Boolean {
+            val s = currentSession ?: return false
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = cm.primaryClip ?: return false
+            if (clip.itemCount <= 0) return false
+            val text = clip.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            if (text.isEmpty()) return false
+            lastSyncedClip = text
+            Thread { Pairing.submitClipboard(s, text) }.start()
+            return true
+        }
     }
+
     private val main = Handler(Looper.getMainLooper())
     private var stream: RtspStream? = null
     private var projection: MediaProjection? = null
-    private var session: Session? = null
+    @Volatile private var session: Session? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var controlThread: Thread? = null
     @Volatile private var activeControlConnection: HttpURLConnection? = null
     @Volatile private var closing = false
+    @Volatile private var suppressDisconnect = false
     @Volatile private var reconnectAttempts = 0
+    @Volatile private var usingUdp = false
+    @Volatile private var videoWidth = 1280
+    @Volatile private var videoHeight = 1280
+    @Volatile private var encodedFps = 60
+    @Volatile private var currentIdleFps = 30
+    private var transmitAudio = false
+    private var quality = "balanced"
+    private var deviceId = ""
+    private var deviceName = ""
+    private var lastAppliedBitrate = 0
     private var previousMediaVolume: Int? = null
     private val audioManager by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
+    private val clipboardManager by lazy { getSystemService(CLIPBOARD_SERVICE) as ClipboardManager }
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (closing || !active) return@OnPrimaryClipChangedListener
+        val s = session ?: return@OnPrimaryClipChangedListener
+        val inspector = ControlAccessibilityService.instance?.inspector
+        if (inspector != null && System.currentTimeMillis() - inspector.copiedAfter < 3000L) return@OnPrimaryClipChangedListener
+        val clip = runCatching { clipboardManager.primaryClip }.getOrNull() ?: return@OnPrimaryClipChangedListener
+        if (clip.itemCount <= 0) return@OnPrimaryClipChangedListener
+        val text = clip.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+        if (text.isEmpty() || text == lastSyncedClip) return@OnPrimaryClipChangedListener
+        lastSyncedClip = text
+        Thread { Pairing.submitClipboard(s, text) }.start()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -67,7 +108,11 @@ class ProjectionService : Service(), ConnectChecker {
         try {
             val encodedSession = intent?.getStringExtra("session") ?: throw IllegalArgumentException("连接已失效，请重新扫码")
             session = Session.fromJson(encodedSession)
-            val transmitAudio = intent.getBooleanExtra("audio", false) && Build.VERSION.SDK_INT >= 29
+            transmitAudio = intent.getBooleanExtra("audio", false) && Build.VERSION.SDK_INT >= 29
+            quality = intent.getStringExtra("quality") ?: "balanced"
+            deviceId = intent.getStringExtra("deviceId") ?: ""
+            deviceName = intent.getStringExtra("deviceName") ?: ""
+
             val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(NotificationChannel("projection", "屏幕投屏", NotificationManager.IMPORTANCE_LOW))
             val stop = PendingIntent.getService(this, 1, Intent(this, ProjectionService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
@@ -77,111 +122,223 @@ class ProjectionService : Service(), ConnectChecker {
                 .setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(null, "停止投屏", stop).build()).build()
             if (Build.VERSION.SDK_INT >= 29) startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
             else startForeground(1, notification)
+
             @Suppress("DEPRECATION") val data = intent.getParcelableExtra<Intent>("data") ?: throw IllegalArgumentException("屏幕共享授权已失效")
             val p = (getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager).getMediaProjection(intent.getIntExtra("code", 0), data)
                 ?: throw IllegalStateException("屏幕共享授权无效，请重新扫码")
             projection = p
-            val source = ScreenSource(this, p, object : MediaProjection.Callback() {
-                override fun onStop() { main.post { finish("系统已停止屏幕共享，请重新扫码") } }
-            })
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION") (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
-            val quality = intent.getStringExtra("quality") ?: "balanced"
-            val maxEdge = if (quality == "smooth") 720 else 1280
-            val preferredFps = if (quality == "smooth") 30 else 60
-            val targetBitrate = when (quality) {
-                "smooth" -> 2_000_000
-                "hd" -> 6_500_000
-                else -> 4_000_000
-            }
-            // Keep a full long edge in both orientations without restarting the capture session.
-            val width = maxOf(16, min(maxEdge, maxOf(metrics.widthPixels, metrics.heightPixels)) / 16 * 16)
-            val height = width
-            val audioSource = if (transmitAudio && Build.VERSION.SDK_INT >= 29)
-                PlaybackAudioSource(p) { main.post { finish("应用声音采集中断，请重新扫码") } } else NoAudioSource()
-            val s = RtspStream(this, this, source, audioSource)
-            stream = s
-            if (transmitAudio) s.setAudioCodec(AudioCodec.OPUS)
-            s.getStreamClient().apply {
-                setProtocol(Protocol.TCP); setSocketType(SocketType.JAVA)
-                setOnlyVideo(!transmitAudio); setAuthorization(session!!.user, session!!.password); setLogs(false)
-                // Cap sender backlog to ~0.5s of video+audio frames so Wi-Fi hiccups recover instead of queuing multi-second lag.
-                runCatching { resizeCache(60) }
-            }
-            fun prepareVideo(fps: Int) = s.prepareVideo(maxOf(width, height), min(width, height),
-                if (fps == 60) targetBitrate else min(targetBitrate, 2_500_000), fps = fps, iFrameInterval = 1,
-                rotation = if (height > width) 90 else 0,
-                profile = MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
-                level = if (fps == 60) MediaCodecInfo.CodecProfileLevel.AVCLevel42 else MediaCodecInfo.CodecProfileLevel.AVCLevel4)
-            val fps = if (preferredFps == 60 && prepareVideo(60)) 60 else {
-                check(prepareVideo(30)) { "当前设备无法初始化 H.264 编码器" }
-                30
-            }
-            // Real screen updates render at full 60fps; keep static-screen idle keepalive at 30fps so frame-gap jumps do not inflate WebRTC's jitter estimator.
-            s.getGlInterface().setForceRender(true, min(30, fps))
-            // StreamBase also needs a prepared encoder for NoAudioSource; it emits no PCM.
-            check(if (transmitAudio) s.prepareAudio(48000, true, 96000) else s.prepareAudio(32000, false, 64000)) {
-                "无法初始化声音编码器，请关闭声音开关后重试"
-            }
-            acquirePowerLocks()
-            reconnectAttempts = 0
-            active = true; currentSession = session; status = "正在连接电脑…"
-            s.startStream(session!!.streamUrl)
+
             val current = session!!
-            controlThread = Thread({
-                while (!closing && active) {
-                    try {
-                        val screen = DisplayMetrics()
-                        @Suppress("DEPRECATION") (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(screen)
-                        val (batLevel, batCharging, batTemp) = readBatteryTelemetry()
-                        val commands = Pairing.controls(current, ControlAccessibilityService.instance != null, transmitAudio, screen.widthPixels, screen.heightPixels,
-                            ControlAccessibilityService.instance?.browser?.info ?: BrowseInfo(),
-                            batLevel, batCharging, batTemp) { activeControlConnection = it }
-                        if (commands == null) { main.post { finish("电脑已断开连接，请重新扫码") }; break }
-                        for (i in 0 until commands.length()) {
-                            val command = commands.getJSONObject(i)
-                            main.post {
-                                val controller = ControlAccessibilityService.instance
-                                val action = command.optString("action")
-                                if (!closing && action == "audio" && transmitAudio) {
-                                    applyAudioRoute(command.optString("route"))
-                                } else if (!closing && action == "vol-up") {
-                                    audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                                } else if (!closing && action == "vol-down") {
-                                    audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
-                                } else if (!closing && action == "bitrate") {
-                                    val bps = command.optInt("bitrate", 0)
-                                    if (bps in 500_000..12_000_000) runCatching { stream?.setVideoBitrateOnFly(bps) }
-                                } else if (!closing && action == "pull-file") {
-                                    val fileId = command.optString("requestId")
-                                    val fileName = command.optString("text", "LanMirror-file")
-                                    if (fileId.isNotEmpty()) Thread { receiveFileFromPc(current, fileId, fileName) }.start()
-                                } else if (!closing && action in setOf("inspect", "resolve")) {
-                                    controller?.browser?.pause(true)
-                                    val complete: (org.json.JSONObject) -> Unit = { result ->
-                                        Thread {
-                                            val share = result.optString("shareText")
-                                            if (!closing && share.isNotEmpty() && result.optString("kind") != "live") {
-                                                try { result.put("media", NativeDouyin.resolve(share, assets)) }
-                                                catch (error: Exception) { result.put("parseError", error.localizedMessage ?: "手机解析失败") }
-                                            }
-                                            if (!closing) Pairing.submitContent(current, result)
-                                        }.start()
-                                    }
-                                    if (command.optString("action") == "resolve") complete(org.json.JSONObject()
-                                        .put("requestId", command.optString("requestId")).put("kind", "unknown").put("shareText", command.optString("shareText")))
-                                    else if (controller != null) controller.inspector.inspect(command.optString("requestId"), complete)
-                                } else if (!closing && controller != null) controller.execute(command, width, height)
-                            }
-                        }
-                    } catch (_: Exception) {
-                        main.post { if (!closing) ControlAccessibilityService.instance?.setDimmed(false); ControlAccessibilityService.instance?.cancelTouch() }
-                        if (!closing) try { Thread.sleep(500) } catch (_: InterruptedException) { break }
-                    }
-                }
-            }, "LanMirror-control").also { it.start() }
+            usingUdp = current.udpStreamUrl.isNotEmpty() && !current.usb
+            acquirePowerLocks()
+            runCatching { clipboardManager.addPrimaryClipChangedListener(clipListener) }
+            reconnectAttempts = 0
+            active = true; currentSession = current; status = "正在连接电脑…"
+            setupAndStartStream(current, usingUdp)
+
+            controlThread = Thread({ runControlLoop() }, "LanMirror-control").also { it.start() }
         } catch (e: Exception) { Log.e("LanMirror", "Screen setup failed", e); finish("无法投屏：${e.localizedMessage}") }
         return START_NOT_STICKY
+    }
+
+    private fun setupAndStartStream(current: Session, useUdp: Boolean) {
+        val p = projection ?: throw IllegalStateException("屏幕共享会话已释放")
+        suppressDisconnect = true
+        runCatching { stream?.release() }
+        stream = null
+        suppressDisconnect = false
+
+        val source = ScreenSource(this, p, object : MediaProjection.Callback() {
+            override fun onStop() { main.post { finish("系统已停止屏幕共享，请重新扫码") } }
+        })
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION") (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
+        val maxLongEdge = when (quality) {
+            "smooth" -> 1280
+            "hd" -> 2160
+            else -> 1920
+        }
+        val preferredFps = if (quality == "smooth") 30 else 60
+        val targetBitrate = if (lastAppliedBitrate in 500_000..16_000_000) lastAppliedBitrate else when (quality) {
+            "smooth" -> 3_000_000
+            "hd" -> 8_500_000
+            else -> 6_000_000
+        }
+        val realW = maxOf(16, metrics.widthPixels)
+        val realH = maxOf(16, metrics.heightPixels)
+        val realLong = maxOf(realW, realH)
+        val realShort = min(realW, realH)
+        val portrait = realH >= realW
+        fun calcSize(longCap: Int): Pair<Int, Int> {
+            val scale = min(1.0, longCap.toDouble() / realLong)
+            val l = maxOf(16, ((realLong * scale).toInt() / 16) * 16)
+            val sh = maxOf(16, ((realShort * scale).toInt() / 16) * 16)
+            return l to sh
+        }
+        var (encLong, encShort) = calcSize(maxLongEdge)
+        val audioSource = if (transmitAudio && Build.VERSION.SDK_INT >= 29)
+            PlaybackAudioSource(p) { main.post { finish("应用声音采集中断，请重新扫码") } } else NoAudioSource()
+        val s = RtspStream(this, this, source, audioSource)
+        stream = s
+        if (transmitAudio) s.setAudioCodec(AudioCodec.OPUS)
+        val activeUdp = useUdp && current.udpStreamUrl.isNotEmpty() && !current.usb
+        usingUdp = activeUdp
+        s.getStreamClient().apply {
+            setProtocol(if (activeUdp) Protocol.UDP else Protocol.TCP)
+            setSocketType(SocketType.JAVA)
+            setOnlyVideo(!transmitAudio)
+            setAuthorization(current.user, current.password)
+            setLogs(false)
+            runCatching { resizeCache(60) }
+        }
+        fun prepareVideo(longEdge: Int, shortEdge: Int, fps: Int): Boolean {
+            val bps = if (fps == 60) targetBitrate else min(targetBitrate, 3_500_000)
+            val rot = if (portrait) 90 else 0
+            val levelHigh = if (longEdge > 1920) MediaCodecInfo.CodecProfileLevel.AVCLevel5 else MediaCodecInfo.CodecProfileLevel.AVCLevel42
+            val candidates = listOf(
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to levelHigh,
+                MediaCodecInfo.CodecProfileLevel.AVCProfileMain to levelHigh,
+                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline to if (fps == 60) MediaCodecInfo.CodecProfileLevel.AVCLevel42 else MediaCodecInfo.CodecProfileLevel.AVCLevel4
+            )
+            for ((profile, level) in candidates) {
+                val ok = runCatching {
+                    s.prepareVideo(longEdge, shortEdge, bps, fps = fps, iFrameInterval = 2, rotation = rot, profile = profile, level = level)
+                }.getOrDefault(false)
+                if (ok) {
+                    Log.i("LanMirror", "Video encoder ready: ${if (portrait) shortEdge else longEdge}x${if (portrait) longEdge else shortEdge}@${fps}fps bps=$bps profile=$profile proto=${if (activeUdp) "UDP" else "TCP"}")
+                    return true
+                }
+            }
+            return false
+        }
+        val fps = when {
+            preferredFps == 60 && prepareVideo(encLong, encShort, 60) -> 60
+            maxLongEdge > 1920 && run { val (l, sh) = calcSize(1920); encLong = l; encShort = sh; preferredFps == 60 && prepareVideo(encLong, encShort, 60) } -> 60
+            prepareVideo(encLong, encShort, 30) -> 30
+            else -> {
+                val (l, sh) = calcSize(1280); encLong = l; encShort = sh
+                check(prepareVideo(encLong, encShort, 30)) { "当前设备无法初始化 H.264 编码器" }
+                30
+            }
+        }
+        videoWidth = if (portrait) encShort else encLong
+        videoHeight = if (portrait) encLong else encShort
+        encodedFps = fps
+        currentIdleFps = min(30, fps)
+        s.getGlInterface().setForceRender(true, currentIdleFps)
+        check(if (transmitAudio) s.prepareAudio(48000, true, 96000) else s.prepareAudio(32000, false, 64000)) {
+            "无法初始化声音编码器，请关闭声音开关后重试"
+        }
+        val targetUrl = if (activeUdp) current.udpStreamUrl else current.streamUrl
+        s.startStream(targetUrl)
+    }
+
+    private fun runControlLoop() {
+        while (!closing && active) {
+            val current = session ?: break
+            try {
+                val screen = DisplayMetrics()
+                @Suppress("DEPRECATION") (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(screen)
+                val (batLevel, batCharging, batTemp) = readBatteryTelemetry()
+                applyThermalIdleGuard(batTemp)
+                val commands = Pairing.controls(
+                    current,
+                    ControlAccessibilityService.instance != null,
+                    transmitAudio,
+                    screen.widthPixels,
+                    screen.heightPixels,
+                    ControlAccessibilityService.instance?.browser?.info ?: BrowseInfo(),
+                    batLevel,
+                    batCharging,
+                    batTemp
+                ) { activeControlConnection = it }
+                if (commands == null) {
+                    // PC session expired or restarted: attempt seamless re-pair for trusted device before giving up.
+                    if (tryRefreshTrustedSession(current)) continue
+                    main.post { finish("电脑已断开连接，请重新扫码") }
+                    break
+                }
+                for (i in 0 until commands.length()) {
+                    val command = commands.getJSONObject(i)
+                    main.post { handleControlCommand(current, command) }
+                }
+            } catch (_: Exception) {
+                main.post { if (!closing) ControlAccessibilityService.instance?.setDimmed(false); ControlAccessibilityService.instance?.cancelTouch() }
+                if (!closing) try { Thread.sleep(500) } catch (_: InterruptedException) { break }
+            }
+        }
+    }
+
+    private fun handleControlCommand(current: Session, command: org.json.JSONObject) {
+        if (closing) return
+        val controller = ControlAccessibilityService.instance
+        val action = command.optString("action")
+        when {
+            action == "audio" && transmitAudio -> applyAudioRoute(command.optString("route"))
+            action == "vol-up" -> audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+            action == "vol-down" -> audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            action == "bitrate" -> {
+                val bps = command.optInt("bitrate", 0)
+                if (bps in 500_000..16_000_000) {
+                    lastAppliedBitrate = bps
+                    runCatching { stream?.setVideoBitrateOnFly(bps) }
+                }
+            }
+            action == "reorient" -> {
+                if (!suppressDisconnect) {
+                    status = "正在重适配横竖屏高清编码…"
+                    runCatching { setupAndStartStream(current, usingUdp) }
+                        .onFailure { err -> Log.w("LanMirror", "Reorient failed: ${err.message}") }
+                }
+            }
+            action == "pull-file" -> {
+                val fileId = command.optString("requestId")
+                val fileName = command.optString("text", "LanMirror-file")
+                if (fileId.isNotEmpty()) Thread { receiveFileFromPc(current, fileId, fileName) }.start()
+            }
+            action in setOf("capture", "inspect", "resolve") -> {
+                if (action != "resolve") controller?.browser?.pause(true)
+                val complete: (org.json.JSONObject) -> Unit = { result ->
+                    Thread {
+                        val share = result.optString("shareText")
+                        if (!closing && action != "capture" && share.isNotEmpty() && result.optString("kind") != "live") {
+                            try { result.put("media", NativeDouyin.resolve(share, assets)) }
+                            catch (error: Exception) { result.put("parseError", error.localizedMessage ?: "手机解析失败") }
+                        }
+                        if (!closing) Pairing.submitContent(current, result)
+                    }.start()
+                }
+                if (action == "resolve") complete(org.json.JSONObject()
+                    .put("requestId", command.optString("requestId")).put("kind", "unknown").put("shareText", command.optString("shareText")))
+                else if (controller != null) controller.inspector.inspect(command.optString("requestId"), complete)
+            }
+            action == "text" && controller != null -> {
+                lastSyncedClip = command.optString("text").trim()
+                controller.execute(command, videoWidth, videoHeight)
+            }
+            controller != null -> controller.execute(command, videoWidth, videoHeight)
+        }
+    }
+
+    private fun tryRefreshTrustedSession(old: Session): Boolean {
+        if (closing || deviceId.isEmpty() || old.host.isEmpty()) return false
+        status = "电脑会话已刷新，正在自动无感重连…"
+        for (attempt in 1..4) {
+            if (closing || !active) return false
+            try {
+                Thread.sleep(1500L * attempt)
+                val refreshed = Pairing.requestDirectConnect(old.host, old.port, deviceId, deviceName, old.usb)
+                session = refreshed
+                currentSession = refreshed
+                main.post {
+                    if (!closing && active) {
+                        runCatching { setupAndStartStream(refreshed, refreshed.udpStreamUrl.isNotEmpty() && !refreshed.usb) }
+                    }
+                }
+                return true
+            } catch (_: Exception) { }
+        }
+        return false
     }
 
     private fun acquirePowerLocks() {
@@ -229,6 +386,24 @@ class ProjectionService : Service(), ConnectChecker {
         stopSelf()
     }
 
+    private fun applyThermalIdleGuard(tempTenths: Int) {
+        if (tempTenths <= 0 || closing || !active) return
+        val targetIdle = when {
+            tempTenths >= 390 -> min(15, encodedFps)
+            tempTenths <= 365 -> min(30, encodedFps)
+            else -> currentIdleFps
+        }
+        if (targetIdle != currentIdleFps) {
+            currentIdleFps = targetIdle
+            main.post {
+                if (!closing && active) {
+                    runCatching { stream?.getGlInterface()?.setForceRender(true, targetIdle) }
+                    Log.i("LanMirror", "Thermal guard adjusted idle keepalive to ${targetIdle}fps (temp=${tempTenths / 10.0}°C)")
+                }
+            }
+        }
+    }
+
     private fun readBatteryTelemetry(): Triple<Int, Boolean, Int> {
         val intent = runCatching { registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) }.getOrNull() ?: return Triple(-1, false, -999)
         val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
@@ -273,14 +448,41 @@ class ProjectionService : Service(), ConnectChecker {
     }
 
     private fun scheduleReconnect(reason: String) {
+        if (suppressDisconnect) return
         val current = session
-        if (closing || !active || projection == null || current == null || reconnectAttempts >= 3) {
+        if (closing || !active || projection == null || current == null) {
+            main.post { finish("投屏连接中断：${reason.take(160)}\n请刷新电脑二维码后重连") }
+            return
+        }
+        // Automatic fallback from LAN UDP to TCP without recreating MediaProjection / VirtualDisplay.
+        if (usingUdp) {
+            Log.w("LanMirror", "UDP stream failed ($reason), falling back to TCP")
+            usingUdp = false
+            status = "UDP 端口受限，正自动切换 TCP 通道…"
+            main.postDelayed({
+                if (!closing && active && session === current) {
+                    suppressDisconnect = true
+                    runCatching {
+                        stream?.stopStream()
+                        stream?.getStreamClient()?.setProtocol(Protocol.TCP)
+                        stream?.startStream(current.streamUrl)
+                    }.onFailure { err ->
+                        suppressDisconnect = false
+                        scheduleReconnect(err.localizedMessage ?: reason)
+                    }
+                    main.postDelayed({ suppressDisconnect = false }, 800)
+                }
+            }, 300)
+            return
+        }
+        if (reconnectAttempts >= 8) {
             main.post { finish("投屏连接中断：${reason.take(160)}\n请刷新电脑二维码后重连") }
             return
         }
         reconnectAttempts++
         val attempt = reconnectAttempts
-        status = "网络波动，正在自动重连（$attempt/3）…"
+        val delayMs = minOf(10_000L, 1500L * attempt)
+        status = "网络波动，正在自动重连（$attempt/8）…"
         main.postDelayed({
             if (!closing && active && session === current) {
                 runCatching {
@@ -290,12 +492,13 @@ class ProjectionService : Service(), ConnectChecker {
                     scheduleReconnect(err.localizedMessage ?: reason)
                 }
             }
-        }, 2000L * attempt)
+        }, delayMs)
     }
 
     override fun onDestroy() {
         closing = true; active = false; currentSession = null
         main.removeCallbacksAndMessages(null)
+        runCatching { clipboardManager.removePrimaryClipChangedListener(clipListener) }
         runCatching { activeControlConnection?.disconnect() }; activeControlConnection = null
         controlThread?.interrupt(); controlThread = null
         releasePowerLocks()
@@ -306,15 +509,18 @@ class ProjectionService : Service(), ConnectChecker {
         runCatching { stream?.release() }; stream = null
         runCatching { projection?.stop() }; projection = null
         session?.let { s -> Thread { Pairing.release(s) }.start() }; session = null
-        if (status == "正在投屏" || status == "正在连接电脑…" || status.startsWith("网络波动")) status = "投屏已停止，可重新扫码连接"
+        if (status == "正在投屏" || status == "正在连接电脑…" || status.startsWith("网络波动") || status.startsWith("UDP") || status.startsWith("电脑会话"))
+            status = "投屏已停止，可重新扫码连接"
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
+
     override fun onConnectionStarted(url: String) { status = "正在连接电脑…" }
     override fun onConnectionSuccess() {
         reconnectAttempts = 0
-        status = "正在投屏"
-        tuneRtspTcpSocket(stream)
+        suppressDisconnect = false
+        status = if (usingUdp) "正在投屏（UDP 极速）" else "正在投屏"
+        if (!usingUdp) tuneRtspTcpSocket(stream)
     }
 
     private fun tuneRtspTcpSocket(rtsp: RtspStream?) {
@@ -336,17 +542,18 @@ class ProjectionService : Service(), ConnectChecker {
             val streamSocket = getFieldValue(rtspClient, "socket") ?: return
             val javaSocket = getFieldValue(streamSocket, "socket") as? java.net.Socket ?: return
             javaSocket.tcpNoDelay = true
-            runCatching { javaSocket.trafficClass = 0x88 } // DSCP AF41 -> Wi-Fi WMM AC_VI low-latency priority
+            runCatching { javaSocket.trafficClass = 0x88 }
             Log.i("LanMirror", "RTSP TCP socket tuned: tcpNoDelay=${javaSocket.tcpNoDelay}, trafficClass=${javaSocket.trafficClass}")
         }.onFailure { err ->
             Log.w("LanMirror", "Unable to tune RTSP TCP socket: ${err.message}")
         }
     }
+
     override fun onConnectionFailed(reason: String) {
         Log.e("LanMirror", "Streaming connection failed: $reason")
         scheduleReconnect(reason)
     }
-    override fun onDisconnect() { if (!closing) scheduleReconnect("连接已断开") }
+    override fun onDisconnect() { if (!closing && !suppressDisconnect) scheduleReconnect("连接已断开") }
     override fun onAuthError() { main.post { finish("连接授权已失效，请重新扫码") } }
     override fun onAuthSuccess() = Unit
     override fun onNewBitrate(bitrate: Long) = Unit

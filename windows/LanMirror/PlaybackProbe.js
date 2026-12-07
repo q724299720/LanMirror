@@ -12,6 +12,8 @@
   let desiredVolume = 1.0;
   let screenW = 0, screenH = 0;
   let highLatencyStreak = 0;
+  let audioHighLatencyStreak = 0;
+  let audioFlushedOnce = false;
   const startedAt = performance.now();
 
   const decoupleAudioVideoSync = sdp => {
@@ -64,9 +66,29 @@
     }
   };
 
+  const guardVideoSrcObject = video => {
+    if (!lowLatencyMode || !video || video.__lanMirrorGuarded) return;
+    const desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
+    if (!desc || !desc.get || !desc.set) return;
+    video.__lanMirrorGuarded = true;
+    Object.defineProperty(video, 'srcObject', {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(val) {
+        // Prevent MediaMTX reader.html from overwriting <video> with the decoupled audio-only MediaStream,
+        // which otherwise flushes Keyframe #1 and freezes the picture until the next IDR keyframe.
+        if (val instanceof MediaStream && val.getVideoTracks().length === 0 && videoOnlyStream) {
+          return;
+        }
+        desc.set.call(this, val);
+      }
+    });
+  };
+
   const applyAudioMode = () => {
     const video = document.querySelector('video');
     if (!video) return;
+    guardVideoSrcObject(video);
     const muted = desiredMuted !== null ? desiredMuted : video.muted;
     const clampedVol = Math.max(0, Math.min(1, desiredVolume));
 
@@ -198,6 +220,7 @@
   window.addEventListener('DOMContentLoaded', () => {
     const video = document.querySelector('video');
     if (!video) return;
+    guardVideoSrcObject(video);
     video.addEventListener('loadedmetadata', applyAudioMode);
     if (video.requestVideoFrameCallback) {
       const frame = (_, metadata) => {
@@ -211,6 +234,8 @@
         previous = null;
         previousAudio = null;
         highLatencyStreak = 0;
+        audioHighLatencyStreak = 0;
+        audioFlushedOnce = false;
         return;
       }
       applyReceiverTargets(peer);
@@ -247,16 +272,40 @@
         droppedFrames:current.framesDropped-old.framesDropped,
         freezes:(current.freezeCount || 0)-(old.freezeCount || 0)});
 
-      // Self-healing watchdog: flush wedged jitter buffer or post-minimize backlog after 4s sustained lag.
+      // Fast self-healing watchdog: recover wedged video jitter buffer within 2s instead of enduring multi-second lag.
       const degraded = jitterBufferMs > 350 || (displayDelay !== null && displayDelay > 450);
-      if (degraded && performance.now() - startedAt > 15000) {
+      if (degraded && performance.now() - startedAt > 10000) {
         highLatencyStreak++;
-        if (highLatencyStreak >= 4) {
+        if (highLatencyStreak >= 2) {
           highLatencyStreak = 0;
           location.reload();
+          return;
         }
       } else {
         highLatencyStreak = 0;
+      }
+
+      // Audio NetEQ self-healing when playing sound on PC: first flush <audio> sink with zero video flicker, then reload if still wedged.
+      if (!desiredMuted && audioJitterBufferMs > 250 && performance.now() - startedAt > 12000) {
+        audioHighLatencyStreak++;
+        if (audioHighLatencyStreak >= 4) {
+          audioHighLatencyStreak = 0;
+          if (lowLatencyMode && decoupledAudioEl && audioOnlyStream && !audioFlushedOnce) {
+            audioFlushedOnce = true;
+            decoupledAudioEl.srcObject = null;
+            setTimeout(() => {
+              if (!desiredMuted && decoupledAudioEl && audioOnlyStream) {
+                decoupledAudioEl.srcObject = audioOnlyStream;
+                decoupledAudioEl.play().catch(() => {});
+              }
+            }, 50);
+          } else if (audioJitterBufferMs > 350 && performance.now() - startedAt > 20000) {
+            location.reload();
+          }
+        }
+      } else {
+        audioHighLatencyStreak = 0;
+        if (audioJitterBufferMs < 120) audioFlushedOnce = false;
       }
     }, 1000);
   });

@@ -94,14 +94,43 @@ data class PairCode(val host: String, val port: Int, val token: String) {
     }
 }
 
-data class Session(val baseUrl: String, val streamUrl: String, val user: String, val password: String, val controlToken: String) {
-    fun toJson() = JSONObject().put("baseUrl", baseUrl).put("streamUrl", streamUrl).put("user", user)
-        .put("password", password).put("controlToken", controlToken).toString()
+data class Session(
+    val baseUrl: String,
+    val streamUrl: String,
+    val user: String,
+    val password: String,
+    val controlToken: String,
+    val udpStreamUrl: String = "",
+    val host: String = "",
+    val port: Int = 8787,
+    val usb: Boolean = false
+) {
+    fun toJson() = JSONObject()
+        .put("baseUrl", baseUrl)
+        .put("streamUrl", streamUrl)
+        .put("user", user)
+        .put("password", password)
+        .put("controlToken", controlToken)
+        .put("udpStreamUrl", udpStreamUrl)
+        .put("host", host)
+        .put("port", port)
+        .put("usb", usb)
+        .toString()
 
     companion object {
         fun fromJson(text: String): Session {
             val j = JSONObject(text)
-            return Session(j.getString("baseUrl"), j.getString("streamUrl"), j.getString("user"), j.getString("password"), j.getString("controlToken"))
+            return Session(
+                j.getString("baseUrl"),
+                j.getString("streamUrl"),
+                j.getString("user"),
+                j.getString("password"),
+                j.getString("controlToken"),
+                j.optString("udpStreamUrl", ""),
+                j.optString("host", ""),
+                j.optInt("port", 8787),
+                j.optBoolean("usb", false)
+            )
         }
     }
 }
@@ -109,6 +138,15 @@ data class Session(val baseUrl: String, val streamUrl: String, val user: String,
 object Pairing {
     fun submitContent(session: Session, result: JSONObject) {
         runCatching { post(session.baseUrl + "/api/content", result.toString(), session.controlToken) }
+    }
+
+    fun submitClipboard(session: Session, text: String): Boolean {
+        val trimmed = text.take(4000)
+        if (trimmed.isEmpty()) return false
+        return runCatching {
+            post(session.baseUrl + "/api/clipboard", JSONObject().put("text", trimmed).toString(), session.controlToken)
+            true
+        }.getOrDefault(false)
     }
     fun controls(
         session: Session,
@@ -151,6 +189,15 @@ object Pairing {
         }
     }
 
+    internal fun validateOptionalUdpUrl(raw: String, expectedHost: String): String {
+        if (raw.isEmpty()) return ""
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return ""
+        return if (uri.scheme == "rtsp" && uri.host == expectedHost && uri.port in 1024..65535 && uri.userInfo == null) uri.toString() else ""
+    }
+
+    private fun parseOptionalUdpUrl(j: JSONObject, expectedHost: String): String =
+        validateOptionalUdpUrl(j.optString("udpStreamUrl", ""), expectedHost)
+
     fun connect(code: PairCode, deviceId: String = "", deviceName: String = ""): Session {
         val payload = JSONObject().put("token", code.token)
         if (deviceId.isNotEmpty()) payload.put("deviceId", deviceId)
@@ -159,7 +206,8 @@ object Pairing {
         val j = JSONObject(response)
         val stream = URI(j.getString("streamUrl"))
         require(stream.scheme == "rtsp" && stream.host == code.host && stream.port == code.port && stream.userInfo == null) { "电脑返回了无效的投屏地址" }
-        return Session(code.baseUrl, stream.toString(), j.getString("user"), j.getString("password"), j.getString("controlToken"))
+        val udpUrl = parseOptionalUdpUrl(j, code.host)
+        return Session(code.baseUrl, stream.toString(), j.getString("user"), j.getString("password"), j.getString("controlToken"), udpUrl, code.host, code.port, false)
     }
 
     fun requestDirectConnect(host: String, port: Int, deviceId: String, deviceName: String, usb: Boolean = false): Session {
@@ -170,7 +218,8 @@ object Pairing {
         val j = JSONObject(response)
         val stream = URI(j.getString("streamUrl"))
         require(stream.scheme == "rtsp" && stream.host == host && stream.port == port && stream.userInfo == null) { "电脑返回了无效的投屏地址" }
-        return Session(baseUrl, stream.toString(), j.getString("user"), j.getString("password"), j.getString("controlToken"))
+        val udpUrl = if (usb) "" else parseOptionalUdpUrl(j, host)
+        return Session(baseUrl, stream.toString(), j.getString("user"), j.getString("password"), j.getString("controlToken"), udpUrl, host, port, usb)
     }
 
     fun downloadFile(session: Session, fileId: String, output: OutputStream) {
